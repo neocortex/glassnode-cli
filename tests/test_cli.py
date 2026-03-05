@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+from pathlib import Path
 
 from glassnode_cli.cli import parse_key_values, run_cli
 
@@ -132,3 +133,84 @@ def test_cli_emits_json_errors(monkeypatch) -> None:
     assert exit_code == 1
     assert payload["success"] is False
     assert payload["code"] == "UNAUTHORIZED"
+
+
+def test_call_dry_run_returns_request_shape() -> None:
+    """Generic calls should support dry-run planning."""
+
+    output = io.StringIO()
+    exit_code = run_cli(
+        [
+            "call",
+            "/v1/metadata/metrics",
+            "--api-key",
+            "test",
+            "--dry-run",
+            "--params",
+            '{"limit": 10}',
+        ],
+        transport=fake_transport,
+        stdout=output,
+    )
+    payload = json.loads(output.getvalue())
+
+    assert exit_code == 0
+    assert payload["data"]["endpoint"] == "/v1/metadata/metrics"
+    assert payload["data"]["params"] == {"limit": 10}
+    assert payload["data"]["requires_key"] is True
+
+
+def test_schema_metric_returns_contract() -> None:
+    """Metric schema should include endpoint and query params."""
+
+    output = io.StringIO()
+    exit_code = run_cli(
+        ["schema", "metric", "market/mvrv", "--api-key", "test"],
+        transport=fake_transport,
+        stdout=output,
+    )
+    payload = json.loads(output.getvalue())
+
+    assert exit_code == 0
+    assert payload["data"]["path"] == "market/mvrv"
+    assert payload["data"]["endpoint"] == "/v1/metrics/market/mvrv"
+    assert "a" in payload["data"]["query_params"]
+
+
+def test_schema_command_subcommand_filters_one_command() -> None:
+    """`schema command` should return one command schema object."""
+
+    output = io.StringIO()
+    exit_code = run_cli(
+        ["schema", "command", "--command-name", "metric bulk", "--api-key", "test"],
+        transport=fake_transport,
+        stdout=output,
+    )
+    payload = json.loads(output.getvalue())
+
+    assert exit_code == 0
+    assert payload["data"]["command"] == "metric bulk"
+    assert payload["data"]["schema"]["description"]
+
+
+def test_cache_refresh_and_status_use_local_cache(tmp_path, monkeypatch) -> None:
+    """Cache refresh should persist entries and status should report them."""
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    refresh_out = io.StringIO()
+    refresh_exit = run_cli(["cache", "refresh", "--api-key", "test"], transport=fake_transport, stdout=refresh_out)
+    refresh_payload = json.loads(refresh_out.getvalue())
+
+    assert refresh_exit == 0
+    assert refresh_payload["data"]["refreshed"] is True
+    assert Path(tmp_path / ".glassnode" / "metadata_cache.json").exists()
+
+    status_out = io.StringIO()
+    status_exit = run_cli(["cache", "status"], transport=fake_transport, stdout=status_out)
+    status_payload = json.loads(status_out.getvalue())
+
+    assert status_exit == 0
+    entries = status_payload["data"]["entries"]
+    assert "assets" in entries
+    assert "metrics" in entries

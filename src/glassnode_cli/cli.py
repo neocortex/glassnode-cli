@@ -8,11 +8,26 @@ from collections.abc import Sequence
 from typing import Any
 
 from glassnode_cli import __version__
+from glassnode_cli.cache import (
+    DEFAULT_CACHE_TTL_SECONDS,
+    cache_status,
+    clear_cache,
+    get_cached_value,
+    set_cached_value,
+)
 from glassnode_cli.client import GlassnodeClient, Transport
+from glassnode_cli.cli_utils import (
+    coerce_list,
+    normalize_global_args,
+    parse_json_object,
+    parse_key_values,
+    render_output,
+)
 from glassnode_cli.config import resolve_api_key, resolve_base_url
-from glassnode_cli.formatting import emit_csv, emit_json, emit_ndjson, emit_table, rows_from_payload, wrap_error, wrap_success
+from glassnode_cli.formatting import emit_json, rows_from_payload, wrap_error, wrap_success
 from glassnode_cli.models import CLIError, RequestPlan, normalize_assets, normalize_metric_summary
 from glassnode_cli.planner import build_metric_params, build_request_plan, parse_timestamp
+from glassnode_cli.schema_contract import build_command_schema, build_endpoint_schema, build_metric_schema
 
 
 class NonExitingArgumentParser(argparse.ArgumentParser):
@@ -41,6 +56,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
     parser.add_argument("--dry-run", action="store_true", help="Show the planned request without calling the API.")
+    parser.add_argument(
+        "--cache-ttl",
+        type=int,
+        default=DEFAULT_CACHE_TTL_SECONDS,
+        help="Metadata cache TTL in seconds for discovery endpoints.",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -62,7 +83,11 @@ def build_parser() -> argparse.ArgumentParser:
     metrics_list.add_argument("--asset", action="append", help="Filter to a supported asset. Repeatable.")
     metrics_list.add_argument("--interval", help="Filter to a supported interval.")
     metrics_list.add_argument("--path-prefix", help="Filter metric paths by prefix.")
-    metrics_list.add_argument("--supports-bulk", action="store_true", help="Filter to metrics that support bulk pulls.")
+    metrics_list.add_argument(
+        "--supports-bulk",
+        action="store_true",
+        help="Filter to metrics that support bulk pulls.",
+    )
     metrics_list.add_argument("--limit", type=int, help="Limit the number of metrics.")
 
     metrics_describe = metrics_subparsers.add_parser("describe", help="Describe a metric path.")
@@ -75,8 +100,29 @@ def build_parser() -> argparse.ArgumentParser:
     metric_bulk = metric_subparsers.add_parser("bulk", help="Fetch a bulk metric query with repeated assets.")
     _add_metric_arguments(metric_bulk, allow_window=True)
 
+    call = subparsers.add_parser("call", help="Execute a generic GET call against an API endpoint.")
+    call.add_argument("endpoint", help="Endpoint path beginning with /, for example /v1/metadata/metrics.")
+    call.add_argument("--params", default="{}", help="JSON object of query parameters.")
+    call.add_argument("--public", action="store_true", help="Skip API key enforcement for public endpoints.")
+
+    cache = subparsers.add_parser("cache", help="Manage local metadata cache.")
+    cache_subparsers = cache.add_subparsers(dest="cache_command", required=True)
+    cache_subparsers.add_parser("status", help="Show metadata cache status.")
+    cache_subparsers.add_parser("refresh", help="Refresh assets and metrics metadata cache.")
+    cache_subparsers.add_parser("clear", help="Delete the metadata cache file.")
+
     schema = subparsers.add_parser("schema", help="Emit the local command schema.")
-    schema.add_argument("--command-name", help="Optional command to focus on.")
+    schema.add_argument("--command-name", help="Optional command to focus on (legacy shortcut for schema command).")
+    schema_subparsers = schema.add_subparsers(dest="schema_command")
+    schema_command = schema_subparsers.add_parser(
+        "command",
+        help="Inspect command schema.",
+    )
+    schema_command.add_argument("--command-name", required=True, help="Command to focus on.")
+    schema_endpoint = schema_subparsers.add_parser("endpoint", help="Inspect one endpoint contract.")
+    schema_endpoint.add_argument("endpoint", help="Endpoint path, for example /v1/metrics/market/mvrv.")
+    schema_metric = schema_subparsers.add_parser("metric", help="Inspect one metric contract.")
+    schema_metric.add_argument("path", help="Metric path, for example market/mvrv.")
 
     return parser
 
@@ -172,8 +218,12 @@ def dispatch(args: argparse.Namespace, client: GlassnodeClient) -> tuple[Any, di
         return handle_metrics(args, client), {"command": f"metrics {args.metrics_command}"}
     if args.command == "metric":
         return handle_metric(args, client), {"command": f"metric {args.metric_command}"}
+    if args.command == "call":
+        return handle_call(args, client), {"command": "call"}
+    if args.command == "cache":
+        return handle_cache(args, client), {"command": f"cache {args.cache_command}"}
     if args.command == "schema":
-        return handle_schema(args), {"command": "schema"}
+        return handle_schema(args, client), {"command": "schema"}
 
     raise CLIError(f"Unknown command: {args.command}", code="INVALID_PARAMS")
 
@@ -194,7 +244,7 @@ def handle_assets(args: argparse.Namespace, client: GlassnodeClient) -> list[dic
     if args.assets_command != "list":
         raise CLIError(f"Unknown assets subcommand: {args.assets_command}", code="INVALID_PARAMS")
 
-    assets = normalize_assets(client.fetch_assets())
+    assets = normalize_assets(fetch_cached_assets(client, ttl_seconds=args.cache_ttl))
     if args.experimental_only:
         assets = [asset for asset in assets if asset.get("is_experimental")]
     elif not args.include_experimental:
@@ -208,7 +258,10 @@ def handle_metrics(args: argparse.Namespace, client: GlassnodeClient) -> Any:
     """Handle metric metadata commands."""
 
     if args.metrics_command == "list":
-        metrics = [normalize_metric_summary(item) for item in _coerce_list(client.fetch_metrics())]
+        metrics = [
+            normalize_metric_summary(item)
+            for item in coerce_list(fetch_cached_metrics(client, ttl_seconds=args.cache_ttl))
+        ]
         if args.asset:
             wanted_assets = {item.upper() for item in args.asset}
             metrics = [
@@ -317,147 +370,92 @@ def execute_chunked_metric(plan: RequestPlan, client: GlassnodeClient) -> dict[s
     }
 
 
-def handle_schema(args: argparse.Namespace) -> dict[str, Any]:
-    """Emit the local command schema."""
+def handle_call(args: argparse.Namespace, client: GlassnodeClient) -> Any:
+    """Handle generic endpoint calls."""
 
-    schema = {
-        "name": "glassnode",
-        "version": __version__,
-        "output": {
-            "default_format": "json",
-            "success": {"success": True, "data": "<payload>", "meta": "<optional>"},
-            "error": {"success": False, "error": "<message>", "code": "<error_code>", "status": 401},
-        },
-        "agent_notes": [
-            "Use --fields-like filtering client-side after fetch when upstream does not support field selection.",
-            "Use --dry-run to inspect the exact request plan before spending credits.",
-            "Use metric bulk with --window auto for long time ranges.",
-            "Prefer JSON for automation. Table and CSV are operator views.",
-        ],
-        "docs": {
-            "readme": "README.md",
-            "examples": "docs/EXAMPLES.md",
-            "implementation_plan": "docs/IMPLEMENTATION_PLAN.md",
-        },
-        "commands": {
-            "auth test": {"description": "Validate connectivity and credentials."},
-            "assets list": {
-                "description": "List supported assets.",
-                "flags": ["--experimental-only", "--include-experimental", "--limit"],
-            },
-            "metrics list": {
-                "description": "List metric metadata from /v1/metadata/metrics.",
-                "flags": ["--asset", "--interval", "--path-prefix", "--supports-bulk", "--limit"],
-            },
-            "metrics describe": {
-                "description": "Describe one metric via /v1/metadata/metric.",
-                "args": ["path"],
-            },
-            "metric get": {
-                "description": "Fetch one metric query.",
-                "args": ["path"],
-                "flags": ["--asset", "--since", "--until", "--interval", "--currency", "--timestamp-format", "--param"],
-            },
-            "metric bulk": {
-                "description": "Fetch one metric with repeated assets and automatic window chunking.",
-                "args": ["path"],
-                "flags": [
-                    "--asset",
-                    "--since",
-                    "--until",
-                    "--interval",
-                    "--currency",
-                    "--timestamp-format",
-                    "--param",
-                    "--window",
-                ],
-            },
-            "schema": {"description": "Emit this local schema."},
-        },
-    }
+    params = parse_json_object(args.params, flag_name="--params")
+    endpoint = args.endpoint if args.endpoint.startswith("/") else f"/{args.endpoint}"
+    if args.dry_run:
+        return {"endpoint": endpoint, "method": "GET", "params": params, "requires_key": not args.public}
+    return client.get(endpoint, params=params, requires_key=not args.public)
 
-    if args.command_name:
-        command = schema["commands"].get(args.command_name)
+
+def handle_cache(args: argparse.Namespace, client: GlassnodeClient) -> dict[str, Any]:
+    """Handle cache subcommands."""
+
+    if args.cache_command == "status":
+        return cache_status(ttl_seconds=args.cache_ttl)
+    if args.cache_command == "clear":
+        removed = clear_cache()
+        return {"cleared": removed}
+    if args.cache_command == "refresh":
+        assets = client.fetch_assets()
+        metrics = client.fetch_metrics()
+        assets_meta = set_cached_value("assets", assets)
+        metrics_meta = set_cached_value("metrics", metrics)
+        return {
+            "refreshed": True,
+            "assets": {"rows": len(normalize_assets(assets)), **assets_meta},
+            "metrics": {"rows": len(coerce_list(metrics)), **metrics_meta},
+        }
+
+    raise CLIError(f"Unknown cache subcommand: {args.cache_command}", code="INVALID_PARAMS")
+
+
+def handle_schema(args: argparse.Namespace, client: GlassnodeClient) -> dict[str, Any]:
+    """Emit command, endpoint, or metric schemas."""
+
+    schema_command_name = args.command_name
+    if args.schema_command == "command":
+        schema_command_name = args.command_name or getattr(args, "command_name", None)
+
+    if args.schema_command == "endpoint":
+        metrics = fetch_cached_metrics(client, ttl_seconds=args.cache_ttl)
+        return build_endpoint_schema(args.endpoint, metrics_payload=metrics)
+    if args.schema_command == "metric":
+        metadata = client.fetch_metric_metadata(args.path)
+        return build_metric_schema(args.path, metadata)
+
+    schema = build_command_schema(__version__)
+    if schema_command_name:
+        command = schema["commands"].get(schema_command_name)
         if not command:
-            raise CLIError(f"Unknown schema command: {args.command_name}", code="NOT_FOUND", status=404)
-        return {"command": args.command_name, "schema": command}
+            raise CLIError(f"Unknown schema command: {schema_command_name}", code="NOT_FOUND", status=404)
+        return {"command": schema_command_name, "schema": command}
     return schema
 
 
-def parse_key_values(items: Sequence[str]) -> dict[str, str]:
-    """Parse repeated key=value arguments."""
+def fetch_cached_assets(client: GlassnodeClient, *, ttl_seconds: int) -> Any:
+    """Load assets from cache or fetch from upstream."""
 
-    parsed: dict[str, str] = {}
-    for item in items:
-        if "=" not in item:
-            raise CLIError(f"Invalid --param value: {item}. Expected key=value.", code="INVALID_PARAMS")
-        key, value = item.split("=", 1)
-        if not key:
-            raise CLIError(f"Invalid --param value: {item}. Key cannot be empty.", code="INVALID_PARAMS")
-        parsed[key] = value
-    return parsed
+    ensure_authenticated(client)
+    cached, _ = get_cached_value("assets", ttl_seconds=ttl_seconds)
+    if cached is not None:
+        return cached
+    assets = client.fetch_assets()
+    set_cached_value("assets", assets)
+    return assets
 
 
-def normalize_global_args(argv: list[str]) -> list[str]:
-    """Allow global flags before or after subcommands.
+def fetch_cached_metrics(client: GlassnodeClient, *, ttl_seconds: int) -> Any:
+    """Load metrics from cache or fetch from upstream."""
 
-    Args:
-        argv: Raw argv without the program name.
-
-    Returns:
-        A reordered argv where supported global flags are moved to the front.
-    """
-
-    value_flags = {"--api-key", "--base-url", "--format"}
-    boolean_flags = {"--pretty", "--dry-run", "--version"}
-    extracted: list[str] = []
-    remaining: list[str] = []
-
-    index = 0
-    while index < len(argv):
-        token = argv[index]
-        if token in boolean_flags:
-            extracted.append(token)
-            index += 1
-            continue
-        if token in value_flags:
-            if index + 1 >= len(argv):
-                raise CLIError(f"Missing value for {token}.", code="INVALID_PARAMS", status=2)
-            extracted.extend([token, argv[index + 1]])
-            index += 2
-            continue
-        remaining.append(token)
-        index += 1
-
-    return extracted + remaining
+    ensure_authenticated(client)
+    cached, _ = get_cached_value("metrics", ttl_seconds=ttl_seconds)
+    if cached is not None:
+        return cached
+    metrics = client.fetch_metrics()
+    set_cached_value("metrics", metrics)
+    return metrics
 
 
-def render_output(payload: dict[str, Any], output_format: str, pretty: bool) -> str:
-    """Render a payload to the selected output format."""
+def ensure_authenticated(client: GlassnodeClient) -> None:
+    """Ensure auth-required commands fail consistently when no API key is set."""
 
-    if not payload.get("success", False):
-        return emit_json(payload, pretty=True)
-
-    data = payload["data"]
-    if output_format == "json":
-        return emit_json(payload, pretty=pretty)
-
-    rows = rows_from_payload(data)
-    if output_format == "table":
-        return emit_table(rows)
-    if output_format == "csv":
-        return emit_csv(rows)
-    if output_format == "ndjson":
-        return emit_ndjson(rows)
-
-    raise CLIError(f"Unsupported output format: {output_format}", code="INVALID_PARAMS")
-
-
-def _coerce_list(payload: Any) -> list[Any]:
-    """Normalize non-list payloads into a list."""
-
-    if isinstance(payload, list):
-        return payload
-    if isinstance(payload, dict) and "data" in payload and isinstance(payload["data"], list):
-        return payload["data"]
-    return [payload]
+    if client.api_key:
+        return
+    raise CLIError(
+        "Missing API key. Set GLASSNODE_API_KEY, pass --api-key, or store it in ~/.glassnode/config.json.",
+        code="UNAUTHORIZED",
+        status=401,
+    )

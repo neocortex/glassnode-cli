@@ -9,6 +9,8 @@ This project is built for automation first:
 - failures use a stable wrapper: `{"success": false, "error": "...", "code": "...", "status": 401}`
 - `--dry-run` shows the exact request plan before you spend credits
 - `metric bulk` can auto-chunk long time ranges into valid windows
+- `call` provides a generic endpoint primitive for agents
+- `cache` manages local metadata caching with TTL controls
 
 The CLI is metadata-driven:
 
@@ -71,6 +73,12 @@ glassnode metrics describe market/mvrv
 glassnode metric get market/mvrv --asset BTC --interval 24h
 glassnode metric bulk market/mvrv --asset BTC --asset ETH --interval 24h --since 2025-01-01 --until 2025-03-01
 glassnode schema
+glassnode schema endpoint /v1/metrics/market/mvrv
+glassnode schema metric market/mvrv
+glassnode call /v1/metadata/metrics --params '{"limit": 10}'
+glassnode cache status
+glassnode cache refresh
+glassnode cache clear
 ```
 
 ## Output Modes
@@ -119,19 +127,31 @@ This returns:
 
 This is especially useful for agent planners and cost control.
 
+## Cache
+
+Discovery metadata is cached under `~/.glassnode/metadata_cache.json`.
+
+```bash
+glassnode cache status
+glassnode cache refresh --api-key "$GLASSNODE_API_KEY"
+glassnode --cache-ttl 300 metrics list
+```
+
 ## Agent Usage
 
 The intended agent loop is:
 
 1. Call `glassnode schema` to inspect the command contract.
-2. Call `glassnode metrics list` or `glassnode metrics describe <path>` to discover valid metrics.
-3. Use `glassnode --dry-run metric ...` to verify the exact query.
-4. Execute the actual `metric get` or `metric bulk` call.
+2. Use `glassnode schema endpoint ...` or `glassnode schema metric ...` before constructing calls.
+3. Call `glassnode metrics list` or `glassnode metrics describe <path>` to discover valid metrics.
+4. Use `glassnode --dry-run metric ...` or `glassnode --dry-run call ...` to verify the exact query.
+5. Execute the actual `metric get`, `metric bulk`, or `call` command.
 
 The README stays intentionally compact. The larger automation cookbook lives here:
 
 - [Agent Examples](docs/EXAMPLES.md)
 - [Implementation Plan](docs/IMPLEMENTATION_PLAN.md)
+- [Rewrite Plan](docs/REWRITE_PLAN.md)
 
 ## Development
 

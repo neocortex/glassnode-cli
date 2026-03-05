@@ -11,6 +11,8 @@ Inspect the local command contract:
 ```bash
 glassnode schema
 glassnode schema --command-name "metric bulk"
+glassnode schema endpoint /v1/metrics/market/mvrv
+glassnode schema metric market/mvrv
 ```
 
 List all metric metadata:
@@ -144,6 +146,32 @@ glassnode --dry-run metric bulk market/mvrv \
   --interval 24h \
   --since 2025-01-01 \
   --until 2025-03-15
+```
+
+## Generic Endpoint Calls
+
+Read any GET endpoint through one uniform command:
+
+```bash
+glassnode call /v1/metadata/metrics --params '{"limit": 10}'
+glassnode call /v1/metrics/market/mvrv --params '{"a": ["BTC"], "i": "24h"}'
+```
+
+Dry-run first:
+
+```bash
+glassnode --dry-run call /v1/metrics/market/mvrv --params '{"a": ["BTC"], "i": "24h"}'
+```
+
+## Metadata Cache
+
+Inspect and manage local metadata cache:
+
+```bash
+glassnode cache status
+glassnode cache refresh
+glassnode cache clear
+glassnode --cache-ttl 300 metrics list
 ```
 
 ## Agent Patterns
